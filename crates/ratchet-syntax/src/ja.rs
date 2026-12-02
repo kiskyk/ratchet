@@ -11,7 +11,7 @@ const ABSOLUTE_MARKERS: &[&str] = &[
     "ではならない", "てはだめ", "ちゃだめ", "なければならない", "なくてはならない", "ねばならない", "ないといけない", "ないとだめ", "ないとダメ", "なきゃだめ", "なきゃダメ",
     "ないでください", "べからず", "てはいけません", "てはなりません", "なければなりません", "不可",
     // Spoken and kanji spellings: 「しちゃダメ」「しなければだめ」「しないで下さい」.
-    "てはダメ", "ちゃダメ", "じゃだめ", "じゃダメ", "なければだめ", "なければダメ", "ないで下さい", "禁物", "べきではない",
+    "てはダメ", "ちゃダメ", "じゃだめ", "じゃダメ", "ではだめ", "ではダメ", "ではいけません", "ではなりません", "なければだめ", "なければダメ", "ないで下さい", "禁物", "べきではない",
     "べきでない",
 ];
 
@@ -34,7 +34,7 @@ const CONDITION_ENDS: &[&str] = &[
 /// Negative endings that state a fact, not an instruction: 「できない」
 /// (cannot), 「いない」 (is not), 「しかない」 (only), 「かもしれない」.
 const DESCRIPTIVE_NEGATIVES: &[&str] = &[
-    "できない", "出来ない", "いない", "しかない", "ではない", "じゃない", "がない", "もない", "はない", "しれない", "限らない",
+    "できない", "出来ない", "いない", "しかない", "ではない", "でない", "じゃない", "がない", "もない", "はない", "しれない", "限らない",
     "にならない", "切れない", "きれない", "かねない", "得ない", "されない", "られない", "わからない", "分からない", "できません",
     "出来ません", "ありません", "いません", "されません", "られません", "しれません", "限りません", "わかりません", "分かりません",
 ];
@@ -48,6 +48,14 @@ const NON_VOLITIONAL: &[&str] = &[
     "機能し", "反応し", "完了し",
 ];
 
+/// The dictionary forms of [`NON_VOLITIONAL`]: 「失敗する」 after 「〜せず」
+/// says what happens, not what to do.
+const NON_VOLITIONAL_DICT: &[&str] = &[
+    "要る", "変わる", "残る", "動く", "通る", "起きる", "効く", "足りる", "壊れる", "消える", "落ちる", "止まる", "終わる",
+    "間に合う", "動作する", "存在する", "一致する", "発生する", "成功する", "失敗する", "変化する", "対応する", "該当する",
+    "依存する", "影響する", "機能する", "反応する", "完了する",
+];
+
 /// Endings that put the whole sentence out of the reader's hands: a
 /// negation over its scope (「必ずしも〜とは限らない」「常に〜わけではない」),
 /// a guess, hearsay, or the past (「以前は必ず確認していた」).
@@ -55,6 +63,13 @@ const NOT_AN_INSTRUCTION: &[&str] = &[
     "わけではない", "わけじゃない", "わけではありません", "とは限らない", "とは限りません", "とは言えない", "とはいえない",
     "とは言えません", "必要はない", "必要はありません", "必要ない", "だろう", "でしょう", "らしい", "ようだ", "そうだ", "た",
     "だった", "でした",
+];
+
+/// The first half of an obligation (「使わなければならない」「使わないと
+/// いけない」): the 「ない」 or 「ません」 after it means "must", not "must not".
+const OBLIGATIONS: &[&str] = &[
+    "なければなら", "なければなり", "なければいけ", "なくてはなら", "なくてはなり", "なくてはいけ", "なくちゃなら",
+    "なくちゃいけ", "なきゃなら", "なきゃいけ", "ねばなら", "ねばなり", "ないといけ", "ないとなら", "ないとなり",
 ];
 
 /// What follows a marker that is named, not used: 「見出しには 禁止 と書く」.
@@ -131,10 +146,6 @@ fn char_before(s: &str, suffix: &str) -> Option<char> {
 /// 「〜しないこと」「〜すること」「〜するな」「〜しません」? Returns the byte
 /// offset of the ending and the ending.
 fn rule_ending(core: &str) -> Option<(usize, &'static str)> {
-    let descriptive = |s: &str| {
-        DESCRIPTIVE_NEGATIVES.iter().any(|d| s.ends_with(d))
-            || NON_VOLITIONAL.iter().any(|v| s.ends_with(&format!("{v}ない")) || s.ends_with(&format!("{v}ません")))
-    };
     if let Some(before) = core.strip_suffix("こと") {
         // 「〜すること」, or 「〜しないこと」 but not 「少ないこと」「できないこと」.
         let stem = before.chars().next_back();
@@ -205,6 +216,7 @@ fn absolute_marker(core: &str) -> Option<(usize, &'static str)> {
     let own = |at: usize, marker: &str| {
         let after = &core[at + marker.len()..];
         let negated = after.starts_with("ではな")
+            || after.starts_with("でな")
             || after.starts_with("じゃな")
             || (marker == "不可" && after.starts_with(NOT_FUKA))
             // 「必ずしも」: not necessarily.
@@ -313,6 +325,306 @@ fn asides(s: &str) -> Vec<(usize, &str)> {
     out
 }
 
+/// Endings that forbid what stands before them, longest first at each
+/// position: 「〜てはいけない」「〜しちゃダメ」「〜しない」「〜せず」
+/// 「〜しません」「〜するな」「〜は禁止」.
+const PROHIBITIVES: &[&str] = &[
+    "てはいけません", "てはなりません", "てはいけない", "てはならない", "ではいけません", "ではなりません", "ではいけない", "ではならない", "てはだめ", "てはダメ", "ではだめ", "ではダメ",
+    "ちゃいけない", "じゃいけない", "ちゃだめ", "ちゃダメ", "じゃだめ", "じゃダメ", "べきではない", "べきでない", "ません", "ない",
+    "ず", "禁止", "厳禁", "不可", "な",
+];
+
+/// 「避ける」「控える」: a soft prohibition, as English `avoid`.
+const AVOIDS: &[&str] = &["避け", "控え"];
+
+/// What may follow a prohibitive ending for it to forbid: the end of the
+/// sentence, a punctuation mark, or a prohibitive form (「〜しないこと」
+/// 「〜しないでください」「〜しないように」). Anything else makes the
+/// negation part of a larger phrase: a noun modifier (「使わない理由」), a
+/// condition (「使わない場合」), a double negative (「使わないとダメ」
+/// 「使わないわけにはいかない」), a guess or hearsay (「使わないだろう」
+/// 「禁止らしい」), a question (「使わないか」), or 「不可欠」. `zu`: the ending
+/// is 「ず」, which an instruction follows (「使わず `pnpm` を使う」). `soft`
+/// also takes advice (「使わないほうがよい」), as English `avoid` does.
+pub fn forbids_before(rest: &str, zu: bool, soft: bool) -> bool {
+    let rest = rest.trim_start_matches([' ', '*', '_']);
+    if zu {
+        // Not 「使わずとも」「使わずに済む」.
+        return !rest.starts_with("とも") && !rest.starts_with("に済");
+    }
+    if let Some(after) = rest.strip_prefix('で') {
+        // 「ないでください」「ないでおく」「禁止です」, not 「ないでいい」「ないでも
+        // 構わない」「禁止ではない」「禁止でない」「禁止でした」「禁止でしょう」.
+        return after.is_empty()
+            || after.starts_with(['く', '下', 'お', '。', '、', '！', '!'])
+            || (after.starts_with('す') && !after.starts_with("すか"));
+    }
+    if let Some(after) = rest.strip_prefix("こと") {
+        return !["はな", "もな", "がな", "はあり"].iter().any(|w| after.starts_with(w));
+    }
+    if let Some(after) = rest.strip_prefix("されて") {
+        return !after.contains("いな") && !after.contains("いません");
+    }
+    rest.is_empty()
+        || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
+        || ["ように", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
+        || (soft && ["ほうが", "方が"].iter().any(|w| rest.starts_with(w)))
+}
+
+/// Does the negation that ends `s` state a fact (「できない」「動作しない」)?
+fn descriptive(s: &str) -> bool {
+    DESCRIPTIVE_NEGATIVES.iter().any(|d| s.ends_with(d))
+        || ["ない", "ません"].iter().filter_map(|e| s.strip_suffix(e)).any(|b| NON_VOLITIONAL.iter().any(|v| b.ends_with(v)))
+}
+
+/// Does the ending `p` at the end of `before`, followed by `after`, forbid?
+fn forbids(before: &str, p: &str, after: &str, soft: bool) -> bool {
+    // An example in a list (「`x` を import せずに使う等」「使わないなど」).
+    // Not an aside after the ending: 「編集しない（package-lock.json 等）」.
+    let phrase = after.split(['（', '(', '）', ')', '。', '、']).next().unwrap_or(after).trim_end();
+    if phrase.ends_with('等') || phrase.ends_with("など") {
+        return false;
+    }
+    let stem = before.chars().next_back();
+    match p {
+        "ない" => {
+            stem.is_some_and(|c| NEGATIVE_STEMS.contains(c))
+                && !OBLIGATIONS.iter().any(|o| before.ends_with(o))
+                && !descriptive(&format!("{before}ない"))
+                // 「使わないわけにはいかない」: must use.
+                && !before.ends_with("わけにはいか")
+                && !before.ends_with("わけにいか")
+                && forbids_before(after, false, soft)
+        }
+        "ません" => {
+            !OBLIGATIONS.iter().any(|o| before.ends_with(o))
+                && !descriptive(&format!("{before}ません"))
+                && forbids_before(after, false, soft)
+        }
+        "ず" => {
+            let word = format!("{before}ず");
+            // 「使わず `pnpm` を使う」: an instruction follows. Not 「フックは
+            // スキップせずに失敗する」, which states what happens.
+            let rest = core(after.split('。').next().unwrap_or(after));
+            let instruction = (plain_ending(rest) || rest.ends_with("こと") || rest.ends_with("ように"))
+                && !NON_VOLITIONAL_DICT.iter().any(|v| rest.ends_with(v));
+            stem.is_some_and(|c| NEGATIVE_STEMS.contains(c))
+                && !NOT_NEGATIVE_ZU.iter().any(|w| word.ends_with(w))
+                && instruction
+                && forbids_before(after, true, soft)
+        }
+        // 「使うな」, not 「ような」「なら」「など」: only at the end of a clause.
+        "な" => {
+            stem.is_some_and(|c| DICTIONARY_ENDS.contains(c))
+                && !before.ends_with("よう")
+                && !before.ends_with("そう")
+                && (after.trim_start().is_empty() || after.trim_start().starts_with(['。', '、', '！', '!', '）', ')']))
+        }
+        "避け" | "控え" => ["る", "ます", "ること"].iter().any(|e| after.strip_prefix(e).is_some_and(|t| forbids_before(t, false, false)))
+            || after.starts_with("てください")
+            || after.starts_with("て下さい"),
+        // 「使わなくてはいけない」「使わなくちゃダメ」: must use.
+        _ => !before.ends_with("なく") && forbids_before(after, false, soft),
+    }
+}
+
+/// Where `text` forbids something: the byte offset of each prohibitive
+/// ending that forbids, not describes (「できない」「動作しない」), modifies
+/// (「使わない理由」) or quotes (「「禁止」と書く」). `soft` also takes advice
+/// and 「避ける」「控える」, as English `avoid` does.
+pub fn prohibitions(text: &str, soft: bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    if !is_japanese(text) {
+        return out;
+    }
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ending = PROHIBITIVES.iter().chain(if soft { AVOIDS } else { &[] }).find(|p| rest.starts_with(**p));
+        match ending {
+            Some(p) => {
+                if forbids(&text[..i], p, &rest[p.len()..], soft) && !quoted_at(text, i) {
+                    out.push(i);
+                }
+                i += p.len();
+            }
+            None => i += rest.chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    out
+}
+
+/// Kana of the godan conjugation: the negative (a), the continuative (i)
+/// and the stem of the te-form, by the dictionary ending.
+const GODAN: &[(char, &str, &str, &str)] = &[
+    ('う', "わ", "い", "っ"),
+    ('く', "か", "き", "い"),
+    ('ぐ', "が", "ぎ", "い"),
+    ('す', "さ", "し", "し"),
+    ('つ', "た", "ち", "っ"),
+    ('ぬ', "な", "に", "ん"),
+    ('ぶ', "ば", "び", "ん"),
+    ('む', "ま", "み", "ん"),
+    ('る', "ら", "り", "っ"),
+];
+
+/// The stems a prohibitive ending attaches to, from a list of verbs:
+/// `"編集:s"` (a noun with する: 編集し, 編集せ, 編集する, and 編集 itself for
+/// 「編集禁止」), `"書き換える:1"` (ichidan: 書き換え), `"使う:5"` (godan:
+/// 使わ, 使い, 使っ). The dictionary form is in every list (「使うな」
+/// 「使うのは禁止」).
+pub fn verb_stems(verbs: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for spec in verbs {
+        let (verb, kind) = spec.rsplit_once(':').unwrap_or((spec, "s"));
+        match kind {
+            "1" => {
+                out.push(verb.strip_suffix('る').unwrap_or(verb).to_string());
+                out.push(verb.to_string());
+            }
+            "5" => {
+                let Some(last) = verb.chars().next_back() else { continue };
+                let base = &verb[..verb.len() - last.len_utf8()];
+                if let Some((_, a, i, te)) = GODAN.iter().find(|(end, ..)| *end == last) {
+                    out.extend([format!("{base}{a}"), format!("{base}{i}"), format!("{base}{te}")]);
+                }
+                out.push(verb.to_string());
+            }
+            _ => {
+                out.extend([format!("{verb}し"), format!("{verb}せ"), format!("{verb}する"), format!("{verb}す"), verb.to_string()]);
+            }
+        }
+    }
+    out
+}
+
+/// The verbs of `stems` (from [`verb_stems`]) that `text` forbids: (byte
+/// offset of the verb, index in `stems`). A prohibitive ending forbids the
+/// verb right before it (「編集しない」「使わず」「書き換えてはいけない」
+/// 「使うな」); 「禁止」「避ける」「認めない」 also take a particle between
+/// (「編集は禁止」「書き換えるのは禁止」「編集を避ける」「スキップすることは認めない」). Spaces do not count, so
+/// 「force push しない」 is 「force pushしない」.
+pub fn prohibited_verbs(text: &str, stems: &[String], soft: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for at in prohibitions(text, soft) {
+        let before = forbidden_head(text, at);
+        out.extend(stem_at_end(before, stems));
+        out.extend(conjunct_stems(before, stems));
+    }
+    out
+}
+
+/// What the prohibitive ending at `at` (from [`prohibitions`]) forbids:
+/// the text before it, less the particle or 「こと」 that 「禁止」「避ける」
+/// and 「認めない」 take (「編集は禁止」「編集するのも禁止」「編集が禁止されている」
+/// 「スキップすることは認めない」 → 「編集」「編集する」「スキップする」).
+pub fn forbidden_head(text: &str, at: usize) -> &str {
+    let mut before = text[..at].trim_end();
+    let mut noun_phrase = ["禁止", "厳禁", "不可", "避け", "控え"].iter().any(|p| text[at..].starts_with(p));
+    // Not allowing is forbidding: 「スキップすることは認めない」「編集は許可しない」.
+    if let Some(b) = ["認め", "許可し", "許可せ", "許さ", "許し"].iter().find_map(|v| before.strip_suffix(v)) {
+        before = b.trim_end();
+        noun_phrase = true;
+    }
+    if noun_phrase {
+        let particles = ["ことは", "ことを", "ことも", "ことが", "こと", "のは", "のを", "のも", "のが", "は", "を", "も", "が", "の"];
+        if let Some(b) = particles.iter().find_map(|p| before.strip_suffix(p)) {
+            before = b.trim_end();
+        }
+    }
+    before
+}
+
+/// The longest of `stems` that `before` ends with, spaces not counted:
+/// (byte offset of the stem in `before`, index in `stems`).
+fn stem_at_end(before: &str, stems: &[String]) -> Option<(usize, usize)> {
+    let compact: String = before.chars().filter(|c| *c != ' ').collect();
+    let (index, stem) = stems.iter().enumerate().filter(|(_, s)| compact.ends_with(&s.replace(' ', ""))).max_by_key(|(_, s)| s.len())?;
+    // Walk back over the stem's characters, skipping spaces.
+    let mut left = stem.chars().filter(|c| *c != ' ').count();
+    let mut start = before.len();
+    for (i, c) in before.char_indices().rev() {
+        if left == 0 {
+            break;
+        }
+        start = i;
+        if c != ' ' {
+            left -= 1;
+        }
+    }
+    Some((start, index))
+}
+
+/// The forbidden verbs that are not the last one before the ending:
+/// 「削除したりスキップしたりしない」 (each 〜たり), 「コミット・ログ出力しない」
+/// and 「編集や本番実行は禁止」 (a list of nouns joined by ・, や, /, with
+/// nothing but list items after it).
+fn conjunct_stems(before: &str, stems: &[String]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let np = ["する", "し", "せ", "す"].iter().find_map(|s| before.strip_suffix(s)).unwrap_or(before).trim_end();
+    if let Some(list) = np.strip_suffix("たり").or_else(|| np.strip_suffix("だり")) {
+        let mut off = 0;
+        for piece in list.replace("だり", "たり").split("たり") {
+            if let Some((at, index)) = stem_at_end(&list[off..off + piece.len()], stems) {
+                out.push((off + at, index));
+            }
+            off += piece.len() + "たり".len();
+        }
+    }
+    // Only nouns are listed this way (「上書き」 too, as 「上書きし」 is a
+    // verb); 「使い、」 ends a clause, not a list item.
+    let mut off = 0;
+    for piece in np.split(['・', 'や', '／', '/']) {
+        let end = off + piece.len();
+        // Not 「更新や確認が終わったら、キャッシュを使わない」: a particle or a
+        // comma after the item ends the list.
+        let rest = &np[end..];
+        if end < np.len() && !rest.contains(['、', '，', ',', 'が', 'を', 'は', 'に', 'で', 'へ', '（', '(', '）', ')']) {
+            if let Some((at, index)) = stem_at_end(piece.trim_end(), stems) {
+                let stem = &stems[index];
+                let noun = stem.chars().next_back().is_some_and(|c| !('\u{3040}'..='\u{309f}').contains(&c))
+                    || stems.contains(&format!("{stem}し"));
+                if noun {
+                    out.push((off + at, index));
+                }
+            }
+        }
+        off = end + np[end..].chars().next().map_or(0, char::len_utf8);
+    }
+    out
+}
+
+/// Are byte offsets `from` and `to` of `text` in one clause: no full stop
+/// and no comma that closes a clause (「し、」「て、」「が、」「ば、」) between
+/// them? 「ロックファイルは、手で編集しない」 is one clause;
+/// 「ロックファイルでインストールし、Wrangler は更新しない」 is two.
+pub fn same_clause(text: &str, from: usize, to: usize) -> bool {
+    let (from, to) = (from.min(to), from.max(to));
+    let span = &text[from..to];
+    if span.contains(['。', ';', '；', '！', '？']) {
+        return false;
+    }
+    // An aside closes between them: 「`a.props`（ロックファイル・警告）の設定を
+    // 変更しない」. Not one a particle follows, which is part of the noun:
+    // 「秘密情報（`.env*`）をコミットしない」.
+    let unmatched_close = span.char_indices().filter(|(_, c)| matches!(c, '）' | ')')).find(|&(i, _)| {
+        let head = &span[..i];
+        head.matches(['）', ')']).count() >= head.matches(['（', '(']).count()
+    });
+    if let Some((i, c)) = unmatched_close {
+        let after = &span[i + c.len_utf8()..];
+        if !after.trim_start().starts_with(['を', 'は', 'も', 'に', 'が']) {
+            return false;
+        }
+    }
+    let last_break = span
+        .match_indices(['、', '，', ','])
+        .rfind(|(i, _)| span[..*i].chars().next_back().is_some_and(|c| "してでりがばらどずく".contains(c)));
+    // A clause that names no topic or object of its own keeps the one before
+    // it: 「`.env` に定義し、コミット禁止」. 「ロックファイルでインストールし、
+    // Wrangler は更新しない」 names its own.
+    last_break.is_none_or(|(i, _)| !span[i..].contains(['は', 'を', 'が']))
+}
 
 /// Does a softening word stand in `core`? 「べきではない」 is a firm "must not".
 fn hedged(core: &str) -> bool {
@@ -333,7 +645,12 @@ pub fn classify(sentence: &str) -> (bool, bool) {
     let normative = hedged
         || absolute_marker(core).is_some()
         || rule_ending(core).is_some()
-        || plain_ending(core);
+        || plain_ending(core)
+        // 「パッケージマネージャは npm だけ」: a restriction.
+        || core.ends_with("だけ")
+        || core.ends_with("のみ")
+        // 「…を使用（`.env` に定義、コミット禁止）」: a prohibition in an aside.
+        || find_absolute(sentence).is_some();
     (normative, hedged)
 }
 
@@ -439,6 +756,8 @@ mod tests {
             ("`pnpm test` を実行しないとダメ。", Some("ないとダメ")),
             ("`pnpm test` を実行しないといけない。", Some("ないといけない")),
             ("git reset HEAD を禁止。", Some("禁止")),
+            ("`--force` は禁止でない。", None),
+            ("秘密ファイルを読んではだめ。", Some("ではだめ")),
             // Spoken and kanji spellings.
             ("本番で実行しちゃダメ。", Some("ちゃダメ")),
             ("テストを実行しなければだめ。", Some("なければだめ")),
@@ -495,5 +814,83 @@ mod tests {
         assert_eq!(core("書かない（理由: 重い（とても））。"), "書かない");
         // Only the end matters: the predicate is last.
         assert_eq!(core("**使う。**"), "**使う");
+    }
+
+    #[test]
+    fn prohibitive_endings() {
+        let forbids = |s: &str, soft: bool| !prohibitions(s, soft).is_empty();
+        for s in [
+            "編集しない。", "編集しないこと", "編集しないでください", "編集しないように", "編集せずに直す", "編集しません",
+            "編集してはいけない", "編集しちゃダメ", "読んじゃだめ", "編集するな", "編集は禁止", "編集禁止です",
+            "編集するべきではない",
+        ] {
+            assert!(forbids(s, false), "{s}");
+        }
+        for s in [
+            // a modifier, a condition, a double negative, a guess, hearsay, a question
+            "編集しない理由", "編集しない場合は", "編集しないとダメ", "編集しないわけにはいかない", "編集しないだろう",
+            "禁止らしい", "編集しないか確認する", "編集しませんでした", "禁止でない", "禁止ではない", "禁止事項", "不可欠",
+            // not needed, a fact
+            "編集しなくていい", "編集しないでいい", "編集できない", "動作しない", "値は変わらない", "必ず", "使うなら",
+            // an example in a list
+            "（`x` を import せずに使う等）", "使わないなど",
+            // 「〜せず」 before a fact
+            "フックはスキップせずに失敗する。",
+            // quoted
+            "「編集しない」と書く",
+        ] {
+            assert!(!forbids(s, false), "{s}");
+        }
+        // Advice and 「避ける」 count only when soft, as English `avoid`.
+        assert!(!forbids("編集しないほうがよい", false));
+        assert!(forbids("編集しないほうがよい", true));
+        assert!(forbids("編集は避ける", true));
+        assert!(!forbids("編集は避けられない", true));
+    }
+
+    #[test]
+    fn verbs_and_clauses() {
+        let stems = verb_stems(&["編集", "使う:5", "書き換える:1", "呼ぶ:5"]);
+        assert!(["編集し", "編集せ", "使わ", "使い", "使っ", "書き換え", "呼ん"].iter().all(|s| stems.iter().any(|t| t == s)));
+        let verbs = |s: &str| prohibited_verbs(s, &stems, false).into_iter().map(|(at, _)| at).collect::<Vec<_>>();
+        for (s, at) in [
+            ("ファイルを編集しない", "ファイルを".len()),
+            ("`x` は使わず `y` を使う", "`x` は".len()),
+            ("書き換えてはいけない", 0),
+            ("編集は禁止", 0),
+            ("書き換えるのは禁止", 0),
+            ("呼んじゃダメ", 0),
+            ("force push しない", usize::MAX),
+        ] {
+            let got = verbs(s);
+            if at == usize::MAX {
+                assert!(got.is_empty(), "{s}: {got:?}");
+            } else {
+                assert_eq!(got, [at], "{s}");
+            }
+        }
+        // A spaced noun with する: 「force push しない」.
+        let push = verb_stems(&["force push"]);
+        assert_eq!(prohibited_verbs("main へ force push しない", &push, false), [("main へ ".len(), 0)]);
+        // Other verbs forbidden do not count.
+        assert!(prohibited_verbs("ファイルを読まない", &stems, false).is_empty());
+        // Lists: each verb in it is forbidden.
+        let edits = verb_stems(&["編集", "削除", "スキップ", "コミット"]);
+        for s in ["テストを削除したりスキップしたりしない", "秘密をコミット・ログ出力しない", "既存ファイルの編集や本番実行は禁止"] {
+            assert!(!prohibited_verbs(s, &edits, false).is_empty(), "{s}");
+        }
+        assert!(prohibited_verbs("ログを出力しない", &edits, false).is_empty());
+        // 「使い、」 ends a clause; it is not a list item.
+        let use_ = verb_stems(&["使う:5"]);
+        assert!(prohibited_verbs("`x` を使い、実ファイルに触れない", &use_, false).is_empty());
+
+        assert!(same_clause("ロックファイルは、手で編集しない", 0, "ロックファイルは、手で編集し".len()));
+        assert!(!same_clause("ロックファイルでインストールし、Wrangler は更新しない", 0, "ロックファイルでインストールし、Wrangler は更新し".len()));
+        assert!(!same_clause("ロックファイルを使う。更新しない", 0, "ロックファイルを使う。更新し".len()));
+        assert!(same_clause("`.env` は編集しない", 0, "`.env` は編集し".len()));
+        let aside = "`a.props`（ロックファイル・警告）の設定を変更しない";
+        assert!(!same_clause(aside, aside.find("ロック").unwrap(), aside.find("しない").unwrap()));
+        let noun = "秘密情報（`.env*`）をコミットしない";
+        assert!(same_clause(noun, noun.find("`.env").unwrap(), noun.find("しない").unwrap()));
     }
 }

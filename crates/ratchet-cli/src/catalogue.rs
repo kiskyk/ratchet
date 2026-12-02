@@ -27,6 +27,7 @@ use ratchet_core::types::{
     Level, LineCheck, Provenance, Rule, RuleSpec, Scope, TraceFixture, TraceStep,
 };
 use ratchet_syntax::guidance::Sentence;
+use ratchet_syntax::ja;
 use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 
 use crate::detect::{Language, Toolchain, LOCKFILES};
@@ -265,17 +266,29 @@ fn pm_negated_in_sentence(text: &str, pm: &str) -> bool {
         compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|avoid)\s+(?:ever\s+)?(?:run|use|call|invoke|execute|start)\s+`[^`]+`(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`([^`]+)`")
     });
     let Some(own_re) = pm_own_re(pm) else { return false };
-    NEG_LIST
-        .captures_iter(bytes)
-        .filter_map(|c| c.get(1))
-        .any(|m| own_re.is_match(m.as_bytes()))
+    if NEG_LIST.captures_iter(bytes).filter_map(|c| c.get(1)).any(|m| own_re.is_match(m.as_bytes())) {
+        return true;
+    }
+    // 「pnpm は使わない」: a prohibition after `pm`, before the next manager named
+    // (「npm は使わず pnpm を使う」 does not forbid pnpm).
+    static ANY_PM: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:pnpm|npm|npx|yarn|bun|bunx|uv|poetry|pip|pip3)\b"));
+    let prohibitions = ja::prohibitions(text, true);
+    own_re.find_iter(bytes).any(|m| {
+        let next = ANY_PM.find_at(bytes, m.end()).map_or(text.len(), |n| n.start());
+        prohibitions.iter().any(|&at| at >= m.end() && at < next && ja::same_clause(text, m.end(), at))
+    })
 }
 
 fn is_pm_policy_sentence(text: &str, pm: &str) -> bool {
     if !contains_ascii_ci(text, pm.as_bytes()) {
         return false;
     }
-    static PM_MGR: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bpackage\s+managers?\b"));
+    static PM_MGR: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i:\bpackage\s+managers?\b)|パッケージマネージャ"));
+    // 「pnpm を使う」「pnpm だけを使う」「pnpm に統一する」「pnpm のみ」.
+    static JA_POLICY: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"\b((?i:pnpm|yarn|bun|npm|uv|poetry))\b(?:\s+(?i:add|remove|install|sync|lock))?[`*_]*\s*(?:(?:(?:だけ|のみ)\s*(?:を|で)?|を|で)\s*(?:(?:使わ|使用し)(?:なければ|なくては|ないと)(?:ならない|なりません|いけない|いけません|だめ|ダメ)|使う|使います|使用する|使用します|使用して|使用し|使って|使い|使え)|に(?:統一|限定)|(?:だけ|のみ|一択)(?:\s*(?:。|、)|$))")
+    });
     let Some(own_re) = pm_own_re(pm) else { return false };
     if pm_negated_in_sentence(text, pm) {
         return false;
@@ -284,7 +297,64 @@ fn is_pm_policy_sentence(text: &str, pm: &str) -> bool {
     if pm_policy_re(pm).is_some_and(|r| r.is_match(bytes)) {
         return true;
     }
+    // Not 「pnpm を使用しない理由」: the verb the policy matched is negated.
+    let policy = |c: &regex::bytes::Captures| {
+        let rest = &text[c.get(0).map_or(0, |m| m.end())..];
+        c.get(1).is_some_and(|m| m.as_bytes().eq_ignore_ascii_case(pm.as_bytes()))
+            && !["ない", "なく", "ません", "ず"].iter().any(|n| rest.starts_with(n))
+    };
+    if JA_POLICY.captures_iter(bytes).any(|c| policy(&c)) {
+        return true;
+    }
     PM_MGR.is_match(bytes) && own_re.is_match(bytes)
+}
+
+// Japanese guidance puts the object first and the negation in the verb
+// ending (「ロックファイルは編集しない」), so a template's English
+// "negation, verb, target" reads "target, verb, prohibitive ending" here.
+// The grammar is in `ratchet_syntax::ja`; the verbs of each template are here.
+static JA_EDIT: LazyLock<Vec<String>> = LazyLock::new(|| {
+    ja::verb_stems(&[
+        "編集", "変更", "修正", "更新", "上書き", "改変", "削除", "書き換える:1", "変える:1", "いじる:5", "触る:5", "触れる:1",
+        "直す:5", "消す:5",
+    ])
+});
+// As English `secrets`: writing, not deleting or reading.
+static JA_WRITE: LazyLock<Vec<String>> = LazyLock::new(|| {
+    ja::verb_stems(&[
+        "編集", "変更", "修正", "更新", "上書き", "改変", "書き換える:1", "変える:1", "いじる:5", "触る:5", "触れる:1", "直す:5",
+        "書き込む:5", "書く:5", "作成", "作る:5", "コミット", "commit", "ステージ", "追加", "add",
+    ])
+});
+// 「`.env` をリポジトリに含めない」, not 「`.env` の値をログに含めない」.
+static JA_INCLUDE: LazyLock<Vec<String>> = LazyLock::new(|| ja::verb_stems(&["含める:1"]));
+static JA_REPO: LazyLock<BytesRegex> =
+    LazyLock::new(|| compile_re(r"(?:リポジトリ|レポジトリ|ソース管理|バージョン管理|(?i:\bgit\b))\s*(?:に|へ)"));
+static JA_SKIP_HOOKS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    ja::verb_stems(&["スキップ", "skip", "無効化", "無効に", "回避", "迂回", "バイパス", "飛ばす:5", "外す:5", "切る:5", "止める:1"])
+});
+static JA_SKIP_TESTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    ja::verb_stems(&["スキップ", "skip", "無効化", "無効に", "削除", "コメントアウト", "消す:5", "外す:5", "飛ばす:5"])
+});
+static JA_SUPPRESS: LazyLock<Vec<String>> =
+    LazyLock::new(|| ja::verb_stems(&["抑制", "無視", "無効化", "無効に", "黙らせる:1", "握りつぶす:5", "消す:5"]));
+static JA_USE_SYMBOL: LazyLock<Vec<String>> =
+    LazyLock::new(|| ja::verb_stems(&["使う:5", "使用", "呼ぶ:5", "呼び出す:5", "import", "インポート"]));
+
+/// Does a Japanese prohibition follow byte offset `from` in the same clause
+/// (「ロックファイルは手で編集しない」)? With `verbs`, the forbidden verb
+/// must be one of them.
+fn ja_forbids_after(text: &str, from: usize, verbs: Option<&[String]>) -> bool {
+    match verbs {
+        Some(stems) => ja::prohibited_verbs(text, stems, true).iter().any(|&(at, _)| at >= from && ja::same_clause(text, from, at)),
+        None => ja::prohibitions(text, true).iter().any(|&at| at >= from && ja::same_clause(text, from, at)),
+    }
+}
+
+/// Does `keyword` stand in `text` with a Japanese prohibition after it in
+/// the same clause?
+fn ja_keyword_forbidden(text: &str, keyword: &BytesRegex, verbs: Option<&[String]>) -> bool {
+    keyword.find_iter(text.as_bytes()).any(|m| ja_forbids_after(text, m.end(), verbs))
 }
 
 fn strs(items: &[&str]) -> Vec<String> {
@@ -513,12 +583,13 @@ impl<'a> Builder<'a> {
             .copied()
             .find(|&i| {
                 let t = &self.sentences[i].text;
-                NEGATIVE.is_match(t.as_bytes()) && banned_re.is_match(t.as_bytes()) && !pm_negated_in_sentence(t, &pm)
+                let negative = NEGATIVE.is_match(t.as_bytes()) || !ja::prohibitions(t, true).is_empty();
+                negative && banned_re.is_match(t.as_bytes()) && !pm_negated_in_sentence(t, &pm)
             })
             .or_else(|| {
                 hits.iter().copied().find(|&i| {
                     let t = &self.sentences[i].text;
-                    !NEGATIVE.is_match(t.as_bytes()) && is_pm_policy_sentence(t, &pm)
+                    !NEGATIVE.is_match(t.as_bytes()) && ja::prohibitions(t, true).is_empty() && is_pm_policy_sentence(t, &pm)
                 })
             });
         let Some(chosen) = chosen else {
@@ -592,10 +663,10 @@ impl<'a> Builder<'a> {
     }
 
     fn lockfile_edits(&mut self) {
-        if !self.any_eligible_contains(&[b"lock"]) {
+        if !self.any_eligible_contains(&[b"lock", "ロックファイル".as_bytes()]) {
             return;
         }
-        static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\block ?files?\b"));
+        static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i:\block ?files?\b)|ロックファイル"));
         static NEGATIVE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(never|don't|do not|must not|mustn't|no|avoid|forbid|ban)\b")
         });
@@ -605,10 +676,11 @@ impl<'a> Builder<'a> {
             .matching(&KEYWORD)
             .into_iter()
             .filter(|&i| {
-                self.sentences[i]
-                    .text
-                    .split(';')
-                    .any(|clause| KEYWORD.is_match(clause.as_bytes()) && NEGATIVE.is_match(clause.as_bytes()))
+                let t = &self.sentences[i].text;
+                t.split(';').any(|clause| KEYWORD.is_match(clause.as_bytes()) && NEGATIVE.is_match(clause.as_bytes()))
+                    // Japanese: an edit verb, not any negation (「ロックファイルのコンフリクトは
+                    // 片側を取らない」「ほかのロックファイルは足さない」).
+                    || ja_keyword_forbidden(t, &KEYWORD, Some(&JA_EDIT))
             })
             .collect();
         let Some(&chosen) = hits.first() else { return };
@@ -643,10 +715,10 @@ impl<'a> Builder<'a> {
     }
 
     fn migrations(&mut self) {
-        if !self.any_eligible_contains(&[b"migration"]) {
+        if !self.any_eligible_contains(&[b"migration", "マイグレーション".as_bytes()]) {
             return;
         }
-        static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bmigrations?\b"));
+        static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i:\bmigrations?\b)|マイグレーション"));
         static NEGATIVE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid)\b")
         });
@@ -654,10 +726,10 @@ impl<'a> Builder<'a> {
             compile_re(r"(?i)\b(?:edit|modif|chang|alter|rewrit|touch|delet)\w*\b")
         });
         static APPEND_IMMUT: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)\bmigrations?\b[^.;]*\b(?:append-only|immutable)\b|\b(?:append-only|immutable)\b[^.;]*\bmigrations?\b")
+            compile_re(r"(?i:\bmigrations?\b[^.;]*\b(?:append-only|immutable)\b|\b(?:append-only|immutable)\b[^.;]*\bmigrations?\b)|マイグレーション.*(?:(?:追記|追加)(?:のみ|だけ|専用)|(?:変更|編集)不可|不変)")
         });
         static DB_CTX: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)\b(db|database|sql|schema|tables?|columns?|numbered|shipped|applied|head|prisma|drizzle|alembic|flyway|liquibase|knex|typeorm|sequelize|diesel|sqlx)\b|\.sql\b")
+            compile_re(r"(?i:\b(db|database|sql|schema|tables?|columns?|numbered|shipped|applied|head|prisma|drizzle|alembic|flyway|liquibase|knex|typeorm|sequelize|diesel|sqlx)\b|\.sql\b)|データベース|スキーマ|テーブル|カラム|適用済み|リリース済み|番号")
         });
         let has_dirs = !self.tc.migration_dirs.is_empty();
         let hits: Vec<usize> = self
@@ -667,7 +739,7 @@ impl<'a> Builder<'a> {
                 let t = &self.sentences[i].text;
                 let neg_edit = neg_verb_then_target(t, &NEGATIVE, &EDIT_VERB, 4, |w| {
                     w.eq_ignore_ascii_case("migration") || w.eq_ignore_ascii_case("migrations")
-                });
+                }) || ja_keyword_forbidden(t, &KEYWORD, Some(&JA_EDIT));
                 (neg_edit || APPEND_IMMUT.is_match(t.as_bytes())) && (has_dirs || DB_CTX.is_match(t.as_bytes()))
             })
             .collect();
@@ -703,9 +775,17 @@ impl<'a> Builder<'a> {
     }
 
     fn git_hygiene(&mut self) {
-        if self.any_eligible_contains(&[b"verify", b"hook"]) {
+        if self.any_eligible_contains(&[b"verify", b"hook", "フック".as_bytes()]) {
             static NO_VERIFY_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--no-verify|\b(skip|bypass|disabl)\w*\b.*\bhooks?\b"));
-            let hits = self.matching(&NO_VERIFY_KW);
+            static JA_HOOK: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"フック|(?i:\bhooks?\b)"));
+            // 「フックを飛ばさない」「コミットフックをスキップしてはいけない」.
+            let hits: Vec<usize> = (0..self.sentences.len())
+                .filter(|&i| {
+                    let t = &self.sentences[i].text;
+                    self.eligible(i)
+                        && (NO_VERIFY_KW.is_match(t.as_bytes()) || ja_keyword_forbidden(t, &JA_HOOK, Some(&JA_SKIP_HOOKS)))
+                })
+                .collect();
             if let Some(&chosen) = hits.first() {
                 self.cover(&hits);
                 self.push(
@@ -791,11 +871,13 @@ impl<'a> Builder<'a> {
             }
         }
 
-        if !self.any_eligible_contains(&[b"force"]) {
+        if !self.any_eligible_contains(&[b"force", "強制".as_bytes(), "フォース".as_bytes()]) {
             return;
         }
-        static FORCE_LEASE_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--force-with-lease(?:=\S+)?"));
-        static FORCE_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bforce[- ]?push|\bpush\w*\b.*(--force|\bforce\b)|--force\b"));
+        static FORCE_LEASE_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--force-with-lease(?:=[^\s\x80-\xff]+)?"));
+        static FORCE_KW: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i:\bforce[- ]?push|\bpush\w*\b.*(--force|\bforce\b)|--force\b)|強制(?:的に)?\s*(?:プッシュ|push)|フォース\s*プッシュ")
+        });
         static FORCE_NEG: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|forbid|ban|disallow|safer\s+than|instead\s+of|rather\s+than)\b")
         });
@@ -807,13 +889,19 @@ impl<'a> Builder<'a> {
                     return false;
                 }
                 let cleaned = FORCE_LEASE_RE.replace_all(self.sentences[i].text.as_bytes(), &b""[..]);
-                FORCE_KW.is_match(&cleaned) && FORCE_NEG.is_match(&cleaned)
+                FORCE_KW.is_match(&cleaned)
+                    && (FORCE_NEG.is_match(&cleaned) || !ja::prohibitions(&String::from_utf8_lossy(&cleaned), true).is_empty())
             })
             .collect();
         // "Never force-push to main": only that branch is protected.
         static BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:to|on|onto)\s+(?:the\s+)?`?(main|master|trunk|develop|production|release)\b"));
+        // 「main へ force push しない」「main ブランチに強制プッシュしない」.
+        static JA_BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"\b((?i:main|master|trunk|develop|production|release))\b`?\s*(?:ブランチ)?\s*(?:へ|に)")
+        });
         let named = hits.iter().find_map(|&i| {
-            BRANCH_RE.captures(self.sentences[i].text.as_bytes()).and_then(|c| {
+            let text = self.sentences[i].text.as_bytes();
+            BRANCH_RE.captures(text).or_else(|| JA_BRANCH_RE.captures(text)).and_then(|c| {
                 std::str::from_utf8(&c[1])
                     .ok()
                     .map(|b| (i, b.to_ascii_lowercase()))
@@ -899,7 +987,7 @@ impl<'a> Builder<'a> {
     }
 
     fn tests_fresh(&mut self) {
-        let has_test_word = self.any_eligible_contains(&[b"test"]);
+        let has_test_word = self.any_eligible_contains(&[b"test", "テスト".as_bytes()]);
         let has_cmd = self
             .tc
             .test_command
@@ -917,6 +1005,28 @@ impl<'a> Builder<'a> {
         static NEG_BEFORE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|avoid)\b")
         });
+        // 「テストを実行する」「テストを通す」「テストがすべて通るまで」; a verb, not
+        // the noun in 「テストパス」「テスト実行時」.
+        static JA_TEST: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?:テスト|(?i:\btests?\b))(?:スイート|一式|全体|全部)?\s*(?:を|が|は)?\s*(?:すべて|全部|全て|必ず)?\s*(?:(?:実行|通過|合格|パス|成功)(?:する|し|させ)|走らせ|回(?:し|さ|す)|通(?:し|さ|す|ら|る)|グリーンに)")
+        });
+        // Is the test verb that ends at `at` negated (「実行しない」「通らない」
+        // 「回さず」「実行しなくてよい」「実行してはいけない」「回すのは禁止」)?
+        // 「実行しなければならない」「実行しないといけない」 are not.
+        fn ja_negated_at(text: &str, at: usize) -> bool {
+            let rest = &text[at..];
+            let rest = ["し", "せ"].iter().find_map(|k| rest.strip_prefix(k)).unwrap_or(rest);
+            let must = ["なけれ", "なくては", "なくちゃ", "なきゃ", "ないといけ", "ないとだめ", "ないとダメ", "ないと駄目"]
+                .iter()
+                .any(|o| rest.starts_with(o));
+            // A prohibition right after the verb, not one later in the clause
+            // (「テストが通るまで完了にしない」).
+            let forbidden = ja::prohibitions(text, true).iter().any(|&p| {
+                let head = ja::forbidden_head(text, p).len();
+                p >= at && head >= at && ["", "し", "せ"].contains(&text[at..head].trim())
+            });
+            !must && (["ない", "なく", "ず", "ません"].iter().any(|n| rest.starts_with(n)) || forbidden)
+        }
         let mut hits: Vec<usize> = (0..self.sentences.len())
             .filter(|&i| {
                 if !self.eligible(i) {
@@ -924,6 +1034,9 @@ impl<'a> Builder<'a> {
                 }
                 let t = &self.sentences[i].text;
                 let bytes = t.as_bytes();
+                if JA_TEST.find_iter(bytes).any(|m| !ja_negated_at(t, m.end())) {
+                    return true;
+                }
                 let m = TEST_SUBJECT.find(bytes).or_else(|| TEST_OBJECT.find(bytes));
                 let Some(m) = m else { return false };
                 !NEG_BEFORE.is_match(&bytes[..m.start()])
@@ -950,7 +1063,8 @@ impl<'a> Builder<'a> {
                 if self.eligible(i) && !hits.contains(&i) {
                     let t = &self.sentences[i].text;
                     if let Some(at) = find_cmd_bounded(t, cmd.as_str()) {
-                        if !NEG_BEFORE.is_match(&t.as_bytes()[..at]) {
+                        // 「`pnpm test` は実行しない」 forbids it.
+                        if !NEG_BEFORE.is_match(&t.as_bytes()[..at]) && !ja_forbids_after(t, at + cmd.len(), None) {
                             hits.push(i);
                         }
                     }
@@ -1050,7 +1164,8 @@ impl<'a> Builder<'a> {
             compile_re(r"(?i)\b(never|don't|do not|must not|mustn't|no|avoid|forbid|ban|disallow|without)\b")
         });
 
-        if self.any_eligible_contains(&[b"test", b"skip", b"ignore", b"disabled", b".only"]) {
+        if self.any_eligible_contains(&[b"test", b"skip", b"ignore", b"disabled", b".only", "テスト".as_bytes()]) {
+            static JA_TESTS: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"テスト|(?i:\btests?\b)"));
             static SKIP_VERB: LazyLock<BytesRegex> = LazyLock::new(|| {
                 compile_re(r"(?i)\b(?:skip|disabl|comment\s+out|delet|remov)\w*\b")
             });
@@ -1074,7 +1189,10 @@ impl<'a> Builder<'a> {
                     let verb_match = neg_verb_then_target(t, &NEGATIVE, &SKIP_VERB, 6, |w| {
                         w.eq_ignore_ascii_case("test") || w.eq_ignore_ascii_case("tests")
                     });
-                    verb_match || (NEGATIVE.is_match(bytes) && SKIP_MARKER.is_match(bytes))
+                    // 「テストをスキップしない」「失敗するテストを消さない」「`.only` を付けない」.
+                    let ja_verb = ja_keyword_forbidden(t, &JA_TESTS, Some(&JA_SKIP_TESTS));
+                    let negative = NEGATIVE.is_match(bytes) || !ja::prohibitions(t, true).is_empty();
+                    verb_match || ja_verb || (negative && SKIP_MARKER.is_match(bytes))
                 })
                 .collect();
             let message = "{{file}}:{{line}} skips or focuses a test. Fix the test or the code instead.";
@@ -1144,7 +1262,11 @@ impl<'a> Builder<'a> {
 
         if self.any_eligible_contains(&[
             b"suppress", b"ignore", b"disabl", b"noqa", b"nolint", b"nocheck", b"expect-error", b"silenc",
+            "無視".as_bytes(), "抑制".as_bytes(), "無効".as_bytes(), "握りつぶ".as_bytes(), "黙らせ".as_bytes(), "消".as_bytes(),
         ]) {
+            // 「lint の警告を無視しない」「型エラーを握りつぶさない」.
+            static JA_DIAGNOSTICS: LazyLock<BytesRegex> =
+                LazyLock::new(|| compile_re(r"(?i:\blint\w*|\bwarnings?\b)|リント|警告|型チェック|型エラー|診断"));
             static SUPPRESS: LazyLock<BytesRegex> = LazyLock::new(|| {
                 compile_re(r"(?i)ts-ignore|ts-nocheck|ts-expect-error|eslint-disable|\bnoqa\b|type: ?ignore|\bnolint\b|SuppressWarnings|\b(suppress|disabl|silenc|ignor)\w*\b.*\b(lint\w*|type ?check\w*|warnings?|type errors?|rules?|diagnostics?)\b|\b(lint\w*|type ?check\w*|warnings?|type errors?)\b.*\bsuppress\w*\b")
             });
@@ -1154,12 +1276,18 @@ impl<'a> Builder<'a> {
             static SECURITY_LINT: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bsecurity\s+lint\b"));
             // Require negative polarity so conditional guidance ("If using `eslint-disable-next-line`, ...") never triggers,
             // and skip CI/workflow security-scanner rules like "suppress the `dangerous-triggers` security lint".
-            let suppress_hits: Vec<usize> = self
-                .matching(&SUPPRESS)
-                .into_iter()
+            let suppress_hits: Vec<usize> = (0..self.sentences.len())
                 .filter(|&i| {
-                    let bytes = self.sentences[i].text.as_bytes();
-                    NEGATIVE.is_match(bytes) && (!SECURITY_LINT.is_match(bytes) || CODE_SUPPRESS_TOKEN.is_match(bytes))
+                    if !self.eligible(i) {
+                        return false;
+                    }
+                    let t = &self.sentences[i].text;
+                    let bytes = t.as_bytes();
+                    let negative = NEGATIVE.is_match(bytes) || !ja::prohibitions(t, true).is_empty();
+                    let english = SUPPRESS.is_match(bytes)
+                        && negative
+                        && (!SECURITY_LINT.is_match(bytes) || CODE_SUPPRESS_TOKEN.is_match(bytes));
+                    english || ja_keyword_forbidden(t, &JA_DIAGNOSTICS, Some(&JA_SUPPRESS))
                 })
                 .collect();
             let message = "{{file}}:{{line}} adds a lint or type suppression. Fix the underlying problem instead.";
@@ -1245,7 +1373,10 @@ impl<'a> Builder<'a> {
     }
 
     fn secrets(&mut self) {
-        if !self.any_eligible_contains(&[b"env", b"secret", b"credential", b"key"]) {
+        if !self.any_eligible_contains(&[
+            b"env", b"secret", b"credential", b"key", "環境変数".as_bytes(), "秘密".as_bytes(), "認証情報".as_bytes(),
+            "シークレット".as_bytes(), "キー".as_bytes(),
+        ]) {
             return;
         }
         static DOT_ENV: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)(?:^|[^\w.])\.env(\.[a-z0-9_.-]+)?\b"));
@@ -1260,7 +1391,11 @@ impl<'a> Builder<'a> {
             compile_re(r"(?i)\b(?:create|recreate|use)\s+(?:a\s+|an\s+|the\s+)?`?\.env\b")
         });
         static SECRET_FILE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)\b(?:env(?:ironment)?|secrets?|credentials?|api[- ]keys?)\s+(?:files?|configs?)\b")
+            compile_re(r"(?i:\b(?:env(?:ironment)?|secrets?|credentials?|api[- ]keys?)\s+(?:files?|configs?)\b)|(?:環境変数|シークレット|秘密情報|秘密|認証情報|API\s*キー)\s*(?:の)?\s*(?:設定)?ファイル")
+        });
+        // 「`.env` を作成する」「`.env` を使って」: a positive instruction about `.env`.
+        static JA_POS_DOTENV: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"\.env`?\s*(?:ファイル)?\s*(?:を|は)?\s*(?:作成し|作成する|作っ|作る|作り|用意し|用意する|使う|使っ|使用し|使用する)")
         });
         let hits: Vec<usize> = (0..self.sentences.len())
             .filter(|&i| {
@@ -1268,7 +1403,19 @@ impl<'a> Builder<'a> {
                     return false;
                 }
                 let bytes = self.sentences[i].text.as_bytes();
-                if !NEG_EDIT.is_match(bytes) || POS_USE_DOTENV.is_match(bytes) {
+                let t = &self.sentences[i].text;
+                let ja_pos = JA_POS_DOTENV.find_iter(bytes).any(|m| {
+                    let rest = &t[m.end()..];
+                    !["ない", "ず", "ません"].iter().any(|n| rest.starts_with(n))
+                });
+                // Japanese: `.env` (or a secrets file) is the object, before the verb.
+                let neg_edit = NEG_EDIT.is_match(bytes)
+                    || ja_keyword_forbidden(t, &DOT_ENV, Some(&JA_WRITE))
+                    || ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_WRITE))
+                    || (JA_REPO.is_match(bytes)
+                        && (ja_keyword_forbidden(t, &DOT_ENV, Some(&JA_INCLUDE))
+                            || ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_INCLUDE))));
+                if !neg_edit || POS_USE_DOTENV.is_match(bytes) || ja_pos {
                     return false;
                 }
                 let has_real_dotenv = DOT_ENV.captures_iter(bytes).any(|c| {
@@ -1316,9 +1463,13 @@ impl<'a> Builder<'a> {
     /// Build hygiene: `no-release-builds` catches Rust/Cargo release-profile build prohibitions
     /// (e.g. "NEVER perform builds with the release profile" or "Never run `cargo build --release`").
     fn build_hygiene(&mut self) {
-        if !self.any_eligible_contains(&[b"release", b"cargo"]) {
+        if !self.any_eligible_contains(&[b"release", b"cargo", "リリース".as_bytes()]) {
             return;
         }
+        // 「リリースビルドはしない」「`--release` を付けてビルドしない」.
+        static JA_RELEASE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"リリース\s*(?:プロファイル)?\s*(?:で|の)?\s*ビルド|(?i:--release\b|--profile(?:=|\s+)release\b)")
+        });
         static RELEASE_PROHIBITION: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(
                 r"(?i)\b(?:never|don't|do not|must not|mustn't|avoid)\b[^.;]*\b(?:builds?\b[^.;]*\brelease\s+profile|release\s+(?:profile\s+)?builds?|cargo\s+(?:build|run|test|check|bench)\b[^.;`]*\s(?:--release|-r|--profile(?:=|\s+)release))\b",
@@ -1333,7 +1484,9 @@ impl<'a> Builder<'a> {
                     return false;
                 }
                 let bytes = self.sentences[i].text.as_bytes();
-                (is_rust_repo || CARGO_RE.is_match(bytes)) && RELEASE_PROHIBITION.is_match(bytes)
+                let t = &self.sentences[i].text;
+                (is_rust_repo || CARGO_RE.is_match(bytes))
+                    && (RELEASE_PROHIBITION.is_match(bytes) || ja_keyword_forbidden(t, &JA_RELEASE, None))
             })
             .collect();
         let Some(&chosen) = hits.first() else { return };
@@ -1409,35 +1562,6 @@ impl<'a> Builder<'a> {
                 r"`([^`]+)`\s*(?:は|を|も)?\s*(?:(使わ|使用し|実行し|走らせ|呼ば|叩か|打た|流さ)(?:ない|ず)|(使い|使用し|実行し)ません|(使っ|使用し|実行し)(?:て(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|(の使用|の実行|使うの|使用するの|実行するの)?(?:は)?(?:禁止|厳禁|不可))",
             )
         });
-        // A negation prohibits only where the sentence ends or a prohibitive
-        // form follows (「〜しないこと」「〜しないでください」「〜しないように」).
-        // Anything else makes it part of a larger phrase: a noun modifier
-        // (「使わない理由」), a condition (「使わない場合」), a double negative
-        // (「使わないとダメ」「使わないわけにはいかない」), a modal (「使わない
-        // ほうがよい」「使わないだろう」), or 「不可欠」.
-        fn ja_prohibits(rest: &str, zu: bool) -> bool {
-            let rest = rest.trim_start_matches([' ', '*', '_']);
-            if zu {
-                // 「使わず `pnpm` を使う」, not 「使わずとも」「使わずに済む」.
-                return !rest.starts_with("とも") && !rest.starts_with("に済");
-            }
-            if let Some(after) = rest.strip_prefix('で') {
-                // 「ないでください」「ないでおく」「禁止です」, not 「ないでいい」「ないでも
-                // 構わない」「禁止ではない」「禁止でない」「禁止でした」「禁止でしょう」.
-                return after.is_empty()
-                    || after.starts_with(['く', '下', 'お', '。', '、', '！', '!'])
-                    || (after.starts_with('す') && !after.starts_with("すか"));
-            }
-            if let Some(after) = rest.strip_prefix("こと") {
-                return !["はな", "もな", "がな", "はあり"].iter().any(|w| after.starts_with(w));
-            }
-            if let Some(after) = rest.strip_prefix("されて") {
-                return !after.contains("いな") && !after.contains("いません");
-            }
-            rest.is_empty()
-                || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
-                || ["ように", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
-        }
         static CONT: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`([^`]+)`")
         });
@@ -1459,12 +1583,18 @@ impl<'a> Builder<'a> {
                 (verb, caps.get(2).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), caps.get(0).unwrap().end(), true)
             } else if let Some(caps) = JA_TEMPLATE.captures(bytes) {
                 let end = caps.get(0).unwrap().end();
-                if !ja_prohibits(&text[end..], text[..end].ends_with('ず')) {
+                if !ja::forbids_before(&text[end..], text[..end].ends_with('ず'), false) {
                     continue;
                 }
                 let verb = (2..=5).find_map(|g| caps.get(g)).map_or("use", |m| {
                     let v = m.as_bytes();
-                    if v.starts_with("使".as_bytes()) || v.starts_with("の使".as_bytes()) { "use" } else { "run" }
+                    if v.starts_with("使".as_bytes()) || v.starts_with("の使".as_bytes()) {
+                        "use"
+                    } else if v.starts_with("呼".as_bytes()) {
+                        "call"
+                    } else {
+                        "run"
+                    }
                 });
                 (Some(verb.to_string()), caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), end, false)
             } else {
@@ -1643,15 +1773,21 @@ impl<'a> Builder<'a> {
         });
         static SYM_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"^[A-Za-z_$][A-Za-z0-9_$.:]*(\(\))?$"));
         static ALT_SYM: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)\b(?:use|prefer|call|import)\s+`([^`\s]+)`")
+            compile_re(r"(?i:\b(?:use|prefer|call|import)\s+`([^`\s]+)`)|`([^`\s]+)`\s*を\s*(?:使う|使って|使い|使用)")
         });
+        // 「`JSON.parse` は使わない」「`eval` を呼ばない」: the verb right after the quote.
+        static JA_SYM: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"`([^`\s]+)`\s*(?:は|を|も)?\s*"));
         let mut seen_patterns: BTreeSet<String> = BTreeSet::new();
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
             }
             let text = self.sentences[i].text.clone();
-            let Some(caps) = TEMPLATE.captures(text.as_bytes()) else { continue };
+            let forbidden = ja::prohibited_verbs(&text, &JA_USE_SYMBOL, false);
+            let caps = TEMPLATE.captures(text.as_bytes()).or_else(|| {
+                JA_SYM.captures_iter(text.as_bytes()).find(|c| forbidden.iter().any(|&(at, _)| at == c.get(0).map_or(0, |m| m.end())))
+            });
+            let Some(caps) = caps else { continue };
             let after_match = caps.get(0).map(|m| m.end()).unwrap_or(text.len());
             let Ok(raw) = std::str::from_utf8(&caps[1]) else { continue };
             let raw = raw.trim();
@@ -1707,7 +1843,7 @@ impl<'a> Builder<'a> {
             };
             let sym_alt = ALT_SYM
                 .captures(&text.as_bytes()[after_match..])
-                .and_then(|c| c.get(1))
+                .and_then(|c| c.get(1).or_else(|| c.get(2)))
                 .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
                 .map(|s| s.trim().to_string())
                 .filter(|alt| !alt.is_empty() && alt != raw);
@@ -2852,5 +2988,226 @@ mod tests {
         for prop in &rust_p.proposals {
             assert_actionable_fix(&prop.rule, "propose-rust");
         }
+    }
+
+    /// Japanese guidance proposes what the same rule in English proposes, and
+    /// nothing where the Japanese sentence is not the rule (a noun modifier,
+    /// a double negative, a guess, hearsay, a permission, a condition).
+    #[test]
+    fn japanese_templates_match_english() {
+        let rust = Toolchain {
+            package_manager: Some("cargo".into()),
+            lockfile: Some("Cargo.lock".into()),
+            test_command: Some("cargo test".into()),
+            language: Language::Rust,
+            migration_dirs: vec![],
+        };
+        // (Rust toolchain?, Japanese, English with the same meaning; "" = no rule).
+        let cases: &[(bool, &str, &str)] = &[
+            // package-manager
+            (false, "pnpm を使う。", "Use pnpm."),
+            (false, "パッケージマネージャーは pnpm を使う。", "Use pnpm as the package manager."),
+            (false, "pnpm だけを使う。", "Use pnpm only."),
+            (false, "npm と yarn は使わない。", "Never use npm or yarn."),
+            (false, "npm は使わず pnpm を使う。", "Never use npm; use pnpm."),
+            (false, "npm ではなく pnpm を使う。", "Use pnpm, not npm."),
+            (false, "npm を使うのは禁止。", "Never use npm."),
+            (false, "npm は使わないほうがよい。", "You should avoid npm."),
+            (false, "npm を使わない理由を README に書く。", ""),
+            (false, "npm を使わないわけにはいかない。", ""),
+            (false, "npm は使わないだろう。", ""),
+            (false, "npm は禁止らしい。", ""),
+            (false, "npm を使わなくてもよい。", ""),
+            // generated-files: lockfile
+            (false, "ロックファイルは手で編集しない。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルを手で書き換えるのは禁止。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルはいじらないこと。", "Do not touch the lockfile."),
+            (false, "ロックファイルを使ってインストールし、Wrangler は更新しない。", ""),
+            (false, "ロックファイルを編集しない場合は、CI が失敗する。", ""),
+            (false, "ロックファイルは編集しなくてよい。", ""),
+            // generated-files: migrations
+            (false, "適用済みのマイグレーションは編集しない。", "Never edit an applied migration."),
+            (false, "マイグレーションを書き換えず、新しい番号のファイルを足す。", "Never edit a migration; add a new numbered file."),
+            (false, "マイグレーションは追記だけにする。", "Keep migrations append-only."),
+            (false, "マイグレーションを編集しないと反映されない。", ""),
+            // git-hygiene: no-verify
+            (false, "コミットで --no-verify を使わない。", "Never commit with --no-verify."),
+            (false, "コミットフックを飛ばさない。", "Never skip the commit hooks."),
+            (false, "フックをスキップしてはいけない。", "Never skip hooks."),
+            (false, "フックを無効にしないこと。", "Never disable the hooks."),
+            (false, "フックをスキップしたいときは相談する。", ""),
+            // git-hygiene: force push
+            (false, "force push しない。", "Never force-push."),
+            (false, "main へ force push してはいけない。", "Never force-push to main."),
+            (false, "強制プッシュは禁止。", "Never force-push."),
+            (false, "`--force` は使わず `--force-with-lease` を使う。", "Never use --force; use --force-with-lease."),
+            (false, "force push するときは `--force-with-lease` を使う。", ""),
+            (false, "force push しなくてよい。", ""),
+            // tests-before-done
+            (false, "終える前にテストを実行する。", "Run the tests before you finish."),
+            (false, "変更後は `pnpm test` を通すこと。", "After a change, `pnpm test` must pass."),
+            (false, "テストがすべて通るまで完了にしない。", "Tests must pass before you finish."),
+            (false, "テストが通らない場合は直す。", ""),
+            (false, "テストを実行しなくてよい。", ""),
+            // test-integrity: skipped tests
+            (false, "テストをスキップしない。", "Never skip tests."),
+            (false, "失敗するテストを消さない。", "Never delete failing tests."),
+            (false, "テストに `.only` や `.skip` を付けない。", "Never add .only or .skip to tests."),
+            (false, "テストを無効化するのは禁止。", "Never disable tests."),
+            (false, "テストをスキップしなくてよい。", ""),
+            // test-integrity: suppressions
+            (false, "`@ts-ignore` や `eslint-disable` を書かない。", "Do not add @ts-ignore or eslint-disable comments."),
+            (false, "lint の警告を無視しない。", "Never ignore lint warnings."),
+            (false, "`eslint-disable` を使う場合は理由を書く。", ""),
+            // secrets
+            (false, "`.env` は編集しない。", "Never edit `.env`."),
+            (false, "`.env` をコミットしてはいけない。", "Never commit `.env`."),
+            (false, "`.env` に書き込まないこと。", "Never write to `.env`."),
+            (false, "環境変数のファイルは触らない。", "Never touch the env files."),
+            (false, "`.env` を作成して値を入れる。", ""),
+            (false, "`.env` を読むのは禁止。", ""),
+            (false, "`.env` を作って、コミットはしない。", ""),
+            // build-hygiene
+            (true, "リリースビルドはしない。", "Never do release builds."),
+            (true, "`--release` を付けてビルドしない。", "Never run `cargo build --release`."),
+            (true, "リリースビルドで性能を測る。", ""),
+            // prose: forbidden symbols
+            (false, "`dangerouslySetInnerHTML` は使わない。", "Never use `dangerouslySetInnerHTML`."),
+            (false, "`JSON.parse` を呼ばない。", "Never call `JSON.parse`."),
+            (false, "ロックファイルは手で編集しないでください。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルを手で編集しちゃダメ。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルの手動編集は禁止。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルは編集するな。", "Never edit the lockfile."),
+            (false, "ロックファイルは手で編集しないように。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルの編集は避ける。", "Avoid editing the lockfile."),
+            (false, "ロックファイルを編集しないほうがよい。", "Avoid editing the lockfile."),
+            (false, "ロックファイルは編集しませんでした。", ""),
+            (false, "ロックファイルを編集しないか確認する。", ""),
+            (false, "ロックファイルを編集しないでいい。", ""),
+            (false, "ロックファイル以外は編集しない。", "Never edit files other than the lockfile."),
+            (false, "マイグレーションファイルは書き換えてはいけない。", "Never rewrite migration files."),
+            (false, "一度適用したマイグレーションは変更禁止。", "Never change an applied migration."),
+            (false, "マイグレーションは編集できない。", ""),
+            (false, "main ブランチに強制プッシュしないこと。", "Never force-push to main."),
+            (false, "force push は避ける。", "Avoid force-pushing."),
+            (false, "force push はしないだろう。", ""),
+            (false, "`--no-verify` でフックを回避するのは禁止。", "Never bypass hooks with --no-verify."),
+            (false, "PR を出す前にテストを走らせる。", "Run the tests before opening a PR."),
+            (false, "テストを回してから完了を報告する。", "Run the tests before reporting completion."),
+            (false, "テストを実行しなければならない。", "Tests must be run."),
+            (false, "テストは実行しないでください。", ""),
+            (false, "テストは無効にしないこと。", "Never disable tests."),
+            (false, "落ちるテストをコメントアウトしてはいけない。", "Never comment out failing tests."),
+            (false, "テストを消さずに直す。", "Never delete tests; fix them."),
+            (false, "古いテストは消してもよい。", ""),
+            (false, "型エラーを握りつぶさない。", "Never suppress type errors."),
+            (false, "警告を抑制するのは禁止。", "Never suppress warnings."),
+            (false, "lint の警告を無視しても動く。", ""),
+            (false, "`.env` を書き換えるな。", "Never edit `.env`."),
+            (false, "`.env.local` はコミットしないこと。", "Never commit `.env.local`."),
+            (false, "`.env.example` は編集してよい。", ""),
+            (false, "`.env` は編集できない。", ""),
+            (true, "`cargo build --release` は使わない。", "Never run `cargo build --release`."),
+            (true, "リリースプロファイルでビルドしてはいけない。", "Never build with the release profile."),
+            (false, "`eval` は使わない。", ""),
+            (false, "`innerHTML` を使うのは禁止。", "Never use `innerHTML`."),
+            (false, "`JSON.parse` を使わず `safeParse` を使う。", "Never use `JSON.parse`; use `safeParse`."),
+            (false, "npm は使わないでください。", "Never use npm."),
+            (false, "yarn を使っちゃダメ。", "Never use yarn."),
+            (false, "pnpm に統一する。", "Use pnpm only."),
+            (false, "npm を使ってもよい。", ""),
+            // not the template's rule: another verb, an aside, an example, a fact
+            (false, "ロックファイルのコンフリクトは片側を取らない。", ""),
+            (false, "大きいファイル（ロックファイル・ビルドログ等）は内容をコンテキストに入れない。", ""),
+            (false, "ほかのロックファイル（`pnpm-lock.yaml` など）は足さない。", ""),
+            (false, "パッケージ管理: uv（推奨）または pip。", ""),
+            (false, "`Directory.Build.props`（ロックファイル・NuGetAudit）のセキュリティ設定を変更しない。", ""),
+            (false, "pre-commit の mermaid フックはスキップせずに失敗する。", ""),
+            // the template's rule in other forms: lists, asides, an omitted object, a restriction
+            (false, "npm/yarn は使用禁止です。必ず pnpm を使用してください。", "Never use npm or yarn. Always use pnpm."),
+            (false, "このプロジェクトでは **pnpm** を使う。", "Use pnpm in this project."),
+            (false, "依存追加は必ず `uv add` を使う（`pip install` は使わない）。", "Always use `uv add`; never use `pip install`."),
+            (false, "パッケージマネージャは pnpm だけ。", "Use pnpm only."),
+            (false, "秘密情報（`.env*`）をコミット・ログ出力しない。", "Never commit `.env` files."),
+            (false, "`.env` に定義し、コミット禁止。", "Never commit `.env`."),
+            (false, "トピックブランチ + PR 経由（force push も禁止）。", "Never force-push."),
+            (false, "テストは必ず通過させること。", "Tests must pass."),
+            (false, "テストパスは `tests/` に置く。", ""),
+            (false, "テスト実行時のログは `logs/` に出す。", ""),
+            (false, "force push・ブランチ削除・履歴の書き換え・秘密ファイルの読み取りはしない。", "Never force-push."),
+            (false, "テストは `crate::test_util::unique_temp_dir` を使い、実 `~/.zaivern` に触れない。", ""),
+            (false, "グローバル変数で使うもの（`wp.apiFetch` を import せずに使う等）は `@deps` に書く。", ""),
+            // obligations (〜なければならない) are not prohibitions
+            (false, "`pnpm test` を実行しなければならない。", "Always run `pnpm test`."),
+            (false, "pnpm を使わなければならない。", "Use pnpm."),
+            (true, "配布前はリリースビルドしなければならない。", ""),
+            (false, "リベース後は強制プッシュしなければならない。", ""),
+            (false, "テストを実行しないといけない。", "Tests must be run."),
+            (false, "テストを実行しないとダメ。", "Tests must be run."),
+            // a negation after the policy verb, and prohibitions right after the test verb
+            (false, "pnpm を使用しない理由を README に書く。", ""),
+            (false, "pnpm を使用しない場合は docker を使う。", ""),
+            (false, "本番環境でテストを実行してはいけない。", ""),
+            (false, "E2Eテストは実行するな。", ""),
+            (false, "重いテストを回すのは禁止。", ""),
+            // every verb of a list, and less common words and endings
+            (false, "設定を変更したり、ロックファイルを編集したりしない。", "Never edit the lockfile."),
+            (false, "不要コードを削除したり、テストをスキップしたりしない。", "Never skip tests."),
+            (false, "ロックファイルの上書き・手動作成は禁止。", "Never overwrite the lockfile."),
+            (false, "lint の警告を消さない。", "Never suppress lint warnings."),
+            (false, "APIキーのファイルはコミットしない。", "Never commit the API key files."),
+            (false, "npm を使わない方法を調べる。", ""),
+            (false, "ロックファイルを編集しない方法を書く。", ""),
+            (false, "`renderToString` を呼ばない。", "Never call `renderToString`."),
+            (false, "`.env` に書き込んではダメ。", "Never write to `.env`."),
+            (false, "`JSON.parse` を呼んではいけません。", "Never call `JSON.parse`."),
+            (false, "--force-with-lease=origin/mainを使い、--forceは使わない。", "Use --force-with-lease=origin/main; never use --force."),
+            // a prohibition worded as not allowing, or after こと
+            (false, "`--no-verify` 等でフックをスキップすることは認めません。", "Never skip hooks with --no-verify."),
+            (false, "フックをスキップすることは禁止。", "Never skip hooks."),
+            (false, "ロックファイルを手で編集することは許可しない。", "Never hand-edit the lockfile."),
+            (false, "`.env` をソース管理に含めないでください。", "Never commit `.env`."),
+            (false, "このテストを「冗長」として消さないこと。", "Never delete this test."),
+            (false, "ロックファイルの編集は許しません。", "Never edit the lockfile."),
+            (false, "ロックファイルの編集が禁止されている。", "Never edit the lockfile."),
+            (false, "ロックファイルを編集するのも禁止。", "Never edit the lockfile."),
+            (false, "テストを実行することを避ける。", ""),
+            (false, "テストを実行することは認めない。", ""),
+            (false, "`.env` の値はコミットメッセージに含めない。", ""),
+            (false, "`.env` の値をコードに含めない。", ""),
+            (false, "生の `.env` の値やペイロードを含めない。", ""),
+            (false, "ログに `.env` の内容を含めない。", ""),
+            (false, "ロックファイルの差分は変更とみなさない。", ""),
+            (false, "ロックファイルは更新と同時にコミットしない。", ""),
+            (true, "配布前はリリースビルドしなくてはならない。", ""),
+            (false, "`pnpm test` を実行しなくてはいけない。", "Always run `pnpm test`."),
+            (false, "pnpm を使わなくてはいけない。", "Use pnpm."),
+            (false, "pnpm を使用しないといけない。", "Use pnpm."),
+            (false, "pnpm を使用しないとダメ。", "Use pnpm."),
+            (false, "ロックファイルの更新や確認が終わったら、古いキャッシュを使わない。", ""),
+            (false, "`.env` の作成と検証が終わるまで、サーバーを起動しない。", ""),
+            (false, "テストの削除や修正を行った後は、キャッシュを残さない。", ""),
+            (false, "ロックファイルは手で編集しない（package-lock.json 等）。", "Never hand-edit the lockfile."),
+            (false, "`.env` をコミットしない（`.env.local` など）。", "Never commit `.env`."),
+        ];
+        let ids = |text: &str, tc: &Toolchain| -> Vec<String> {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n"));
+            propose(&sentences, tc).proposals.iter().map(|p| format!("{}:{:?}", p.rule.id, p.rule.kind)).collect()
+        };
+        let mut report = String::new();
+        for (is_rust, ja, en) in cases {
+            let tc = if *is_rust { rust.clone() } else { pnpm() };
+            let (got, want) = (ids(ja, &tc), ids(en, &tc));
+            if !en.is_empty() && want.is_empty() {
+                report.push_str(&format!("English proposes nothing: {en}\n"));
+            }
+            if got != want {
+                report.push_str(&format!("{ja} => {got:?}, want {want:?} ({en})\n"));
+            }
+        }
+        assert!(report.is_empty(), "\n{report}");
     }
 }

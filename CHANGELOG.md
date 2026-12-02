@@ -4,8 +4,13 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Every `ratchet init` template reads Japanese**: `package-manager`, `no-lockfile-edits`, `migrations-append-only`, `no-verify`, `no-force-push`, `tests-fresh`, `no-skipped-tests`, `no-new-suppressions`, `no-env-edits`, `no-release-builds` and forbidden symbols now find their rules in Japanese guidance (`ロックファイルは手で編集しない`, ``` `.env` をコミットしない ```, `pnpm を使う`), not only `never_run`. `ratchet-syntax/src/ja.rs` gains the shared grammar: where a sentence forbids (`prohibitions`), which verb it forbids (`verb_stems`, `prohibited_verbs`, including lists such as `コミット・ログ出力しない` and `〜したり〜したりしない`), and whether a target and a verb share a clause (`same_clause`). See "Japanese" under W102 in `docs/SKILL-FORMAT.md`.
+
 ### Fixed
 - **A flag a `when: finish` rule requires counts wherever it stands after the subcommand.** With `require: go test -race`, `go test ./... -race` was not taken as a run of the family, because the family's words were matched in order and the package came first; `cargo test parser --all-features` against `require: cargo test --all-features` failed the same way. A required flag is now found anywhere after the subcommand words and before `--`, with its value when the family gives one (`--fail-on warning`, also as `--fail-on=warning`). A family that opens with a flag (`python -m pytest`) keeps its order.
+- Japanese W102: `禁止でない` is a negation, not a prohibition; `〜ではだめ` and `〜ではいけません` are prohibitions, as `〜てはだめ` and `〜てはいけません` already were.
+- `no-force-push`: `--force-with-lease=<ref>` directly followed by a non-ASCII character (`origin/main—never --force`) no longer swallows the rest of the sentence, so the `never` after it counts.
 
 ## [0.1.3] - 2026-12-01
 
